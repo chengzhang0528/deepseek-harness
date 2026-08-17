@@ -28,6 +28,7 @@ function fakeInternals() {
   let nextFd = 10
   let ps = ''
   let tpgid = '0'
+  let cim = ''
   const internals: ProcessInspectorInternals = {
     readFile(path) {
       const value = files.get(path)
@@ -54,6 +55,7 @@ function fakeInternals() {
     },
     close(fd) { fds.delete(fd) },
     exec(_file, args) {
+      if (args.some(arg => arg.includes('Get-CimInstance'))) return cim
       if (args.includes('tpgid=')) return tpgid
       return ps
     },
@@ -63,6 +65,7 @@ function fakeInternals() {
     internals, files, dirs, memories, kills,
     setPs(value: string) { ps = value },
     setTpgid(value: string) { tpgid = value },
+    setCim(value: string) { cim = value },
   }
 }
 
@@ -243,6 +246,48 @@ describe('macOS process inspector', () => {
     expect(createProcessInspector('darwin', 'arm64', fake.internals).foregroundPgid(1)).toBeUndefined()
     fake.internals.exec = () => { throw new Error('gone') }
     expect(createProcessInspector('darwin', 'arm64', fake.internals).foregroundPgid(1)).toBeUndefined()
-    expect(() => createProcessInspector('win32', 'x64', fake.internals)).toThrow('unsupported on platform win32')
+    expect(() => createProcessInspector('freebsd', 'x64', fake.internals)).toThrow('unsupported on platform freebsd')
+  })
+})
+
+describe('Windows process inspector', () => {
+  it('builds the process tree, treats the shell as its own foreground group, and identity-fences signals', () => {
+    const fake = fakeInternals()
+    fake.setCim('10\t1\t20260101\n11\t10\t20260102\n12\t11\t20260103\n13\t99\t20260104\nmalformed\n')
+    const inspector = createProcessInspector('win32', 'x64', fake.internals)
+    expect(inspector.foregroundPgid(10)).toBe(10)
+    expect(inspector.isStdinWaiting(10)).toBe(false)
+    expect(inspector.processTree(10)).toEqual([
+      { pid: 12, started: '20260103' },
+      { pid: 11, started: '20260102' },
+      { pid: 10, started: '20260101' },
+    ])
+    expect(inspector.processTree(99)).toEqual([])
+    expect(inspector.processSession(10)).toEqual([])
+    expect(inspector.isAlive({ pid: 11, started: '20260102' })).toBe(true)
+    expect(inspector.isAlive({ pid: 11, started: 'old' })).toBe(false)
+    inspector.signalGroup(10, 'SIGINT')
+    inspector.signalProcess({ pid: 11, started: '20260102' }, 'SIGKILL')
+    inspector.signalProcess({ pid: 12, started: 'missing' }, 'SIGTERM')
+    expect(fake.kills).toEqual([[11, 'SIGKILL']])
+  })
+
+  it('caches the snapshot briefly and throws an install hint when PowerShell is unavailable', () => {
+    const fake = fakeInternals()
+    fake.setCim('10\t1\t20260101\n')
+    const inspector = createProcessInspector('win32', 'x64', fake.internals)
+    let calls = 0
+    fake.internals.exec = (_file, args) => {
+      calls += 1
+      if (args.some(arg => arg.includes('Get-CimInstance'))) return '10\t1\t20260101\n'
+      throw new Error('unexpected exec')
+    }
+    expect(inspector.isAlive({ pid: 10, started: '20260101' })).toBe(true)
+    expect(inspector.isAlive({ pid: 10, started: '20260101' })).toBe(true)
+    expect(calls).toBe(1)
+
+    fake.internals.exec = () => { throw new Error('spawnSync powershell.exe ENOENT') }
+    expect(() => createProcessInspector('win32', 'x64', fake.internals).processTree(10))
+      .toThrow('needs PowerShell (powershell.exe)')
   })
 })

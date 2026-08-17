@@ -356,6 +356,85 @@ class MacProcessInspector extends PosixProcessInspector {
 
 }
 
+interface CimEntry extends ProcessTreeEntry {}
+
+/** PowerShell CIM snapshot: one tab-separated `pid\tppid\tstarted` line per process. */
+const WINDOWS_CIM_COMMAND = 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CreationDate)" }'
+
+function windowsProcessTable(internals: ProcessInspectorInternals): CimEntry[] {
+  let text: string
+  try {
+    text = internals.exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_CIM_COMMAND])
+  } catch (error) {
+    throw new Error(
+      `subprocess-local: terminal inspection on win32 needs PowerShell (powershell.exe) with WMI/CIM; install Windows PowerShell 3.0+ or PowerShell Core, then retry (${(error as Error).message})`,
+      { cause: error },
+    )
+  }
+  return text.replace(/^\uFEFF/, '').split(/\r?\n/).flatMap((line) => {
+    const [pidText, parentPidText, started] = line.split('\t')
+    if (pidText === undefined || parentPidText === undefined || started === undefined) return []
+    const pid = Number(pidText)
+    const parentPid = Number(parentPidText)
+    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(parentPid)) return []
+    return [{ pid, parentPid, started }]
+  })
+}
+
+/**
+ * Windows process-table inspection through PowerShell CIM. Windows has no
+ * POSIX process groups or sessions, so the shell is treated as its own
+ * foreground group (prompt-based readiness still works), stdin-waiting probes
+ * report false (readiness falls back to output quiet), and signalling
+ * degrades to per-process termination. Snapshots are cached briefly because
+ * readiness polls run every tens of milliseconds and each snapshot costs a
+ * powershell.exe startup.
+ */
+class WindowsProcessInspector implements ProcessInspector {
+  private cachedTable: ProcessTreeEntry[] | undefined
+  private cachedAt = 0
+
+  constructor(private readonly internals: ProcessInspectorInternals) {}
+
+  processTable(): ProcessTreeEntry[] {
+    const now = Date.now()
+    if (this.cachedTable !== undefined && now - this.cachedAt < 250) return this.cachedTable
+    const table = windowsProcessTable(this.internals)
+    this.cachedTable = table
+    this.cachedAt = now
+    return table
+  }
+
+  foregroundPgid(shellPid: number): number {
+    return shellPid
+  }
+
+  isStdinWaiting(_pgid: number): boolean {
+    return false
+  }
+
+  signalGroup(_pgid: number, _signal: SubprocessTerminalSignal): void {
+    // Windows has no POSIX process groups; node-pty writes are the interrupt path.
+  }
+
+  signalProcess(identity: ProcessIdentity, signal: 'SIGTERM' | 'SIGKILL'): void {
+    if (this.isAlive(identity)) this.internals.kill(identity.pid, signal)
+  }
+
+  processTree(rootPid: number): ProcessIdentity[] {
+    return processTree(this.processTable(), rootPid)
+  }
+
+  processSession(_sessionId: number): ProcessIdentity[] {
+    return []
+  }
+
+  isAlive(identity: ProcessIdentity): boolean {
+    return this.processTable().some(entry => entry.pid === identity.pid && entry.started === identity.started)
+  }
+
+}
+
 /**
  * Create the supported platform inspector or fail at plugin load.
  * @param platform - target Node platform.
@@ -370,5 +449,6 @@ export function createProcessInspector(
 ): ProcessInspector {
   if (platform === 'linux') return new LinuxProcessInspector(arch, internals)
   if (platform === 'darwin') return new MacProcessInspector(internals)
+  if (platform === 'win32') return new WindowsProcessInspector(internals)
   throw new Error(`subprocess-local: terminal inspection is unsupported on platform ${platform}`)
 }
